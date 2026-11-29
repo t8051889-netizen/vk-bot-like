@@ -88,9 +88,11 @@ async def handle_chat_message(message: Message):
                     liked = getattr(raw_res, "liked", 0)
 
                 if int(liked) == 0:
-                    missing_likes.append(p_url)
+                    # Формируем гарантированно рабочую ссылку заново из ID
+                    clean_url = f"https://vk.com{p_owner}_{p_item}"
+                    missing_likes.append(clean_url)
             except Exception as e:
-                await message.answer(f"⚠️ Ошибка API при проверке {p_url}: {e}")
+                await message.answer(f"⚠️ Ошибка API при проверке: {e}")
                 return
 
         if missing_likes:
@@ -117,7 +119,7 @@ async def handle_chat_message(message: Message):
         await db.commit()
 
     await message.answer(
-        f"✅ [id{user_id}|Пост] принят в очередь! (Проверено постов: {len(recent_posts)})"
+        f"✅ [id{user_id}|Пост] принят в очередь! Участники, не забудьте поддержать лайком."
     )
 
 
