@@ -14,15 +14,18 @@ bot = Bot(token=GROUP_TOKEN)
 user_api = API(token=USER_TOKEN)
 DB_NAME = "likes_bot.db"
 
+# Поиск полной ссылки на пост, фото, видео или клип
 FULL_URL_REGEX = re.compile(
-    r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(wall|photo|clip)(-?\d+)_(\d+)[^\s]*)"
+    r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(wall|photo|clip|video)(-?\d+)_(\d+)[^\s]*)"
 )
-SHORT_ITEM_REGEX = re.compile(r"(wall|photo|clip)(-?\d+)_(\d+)")
+# Запасной поиск короткой ссылки без https://
+SHORT_ITEM_REGEX = re.compile(r"(wall|photo|clip|video)(-?\d+)_(\d+)")
 
 TYPE_MAP = {
     "wall": "post",
     "photo": "photo",
     "clip": "video",
+    "video": "video",
 }
 
 
@@ -44,6 +47,19 @@ async def init_db():
         except Exception:
             pass
         await db.commit()
+
+
+async def get_user_mention(user_id: int) -> str:
+    """Возвращает кликабельное имя и фамилию пользователя вида [id123|Имя Фамилия]."""
+    try:
+        users = await bot.api.users.get(user_ids=[user_id])
+        if users:
+            first_name = users[0].first_name
+            last_name = users[0].last_name
+            return f"[id{user_id}|{first_name} {last_name}]"
+    except Exception as e:
+        print(f"Ошибка получения имени пользователя {user_id}: {e}")
+    return f"[id{user_id}|Участник]"
 
 
 async def send_and_delete(message: Message, text: str, delay: int = DELETE_DELAY):
@@ -83,12 +99,18 @@ async def is_chat_admin(peer_id: int, user_id: int) -> bool:
 
 @bot.on.chat_message()
 async def handle_chat_message(message: Message):
+    # Игнорируем сообщения от самого бота и других сообществ
     if message.from_id < 0:
+        return
+
+    # Игнорируем системные уведомления ВК (вход/выход участников, закреп и т.д.)
+    if message.action:
         return
 
     text = (message.text or "").strip()
     peer_id = message.peer_id
     user_id = message.from_id
+    mention = await get_user_mention(user_id)
 
     # --- КОМАНДА !сброс ДЛЯ АДМИНОВ И СОЗДАТЕЛЕЙ ---
     if text.lower() == "!сброс":
@@ -97,17 +119,16 @@ async def handle_chat_message(message: Message):
                 await db.execute("DELETE FROM posts WHERE peer_id = ?", (peer_id,))
                 await db.commit()
 
-            # Планируем удаление самой команды админа через 5 минут
             asyncio.create_task(
                 _delete_later(peer_id, message.conversation_message_id, DELETE_DELAY)
             )
             await send_and_delete(
                 message,
-                f"🧹 [id{user_id}|Администратор] очистил очередь! Список публикаций для проверки пуст.",
+                f"🧹 {mention} очистил(а) очередь! Список публикаций для проверки пуст.",
             )
         return
 
-    # --- ОБРАБОТКА ССЫЛОК И ВЛОЖЕНИЙ ---
+    # --- ПОИСК ССЫЛОК И ВЛОЖЕНИЙ ---
     full_match = FULL_URL_REGEX.search(text)
     short_match = SHORT_ITEM_REGEX.search(text)
 
@@ -146,9 +167,28 @@ async def handle_chat_message(message: Message):
                 post_url = f"https://vk.comclip{owner_id}_{item_id}"
                 break
 
+    # --- ЕСЛИ В СООБЩЕНИИ НЕТ ССЫЛКИ НА ПОСТ/ФОТО/ВИДЕО/КЛИП ---
     if not item_type or not owner_id or not item_id:
+        # Сообщения от администраторов и создателя чата не трогаем
+        if await is_chat_admin(peer_id, user_id):
+            return
+
+        try:
+            await bot.api.messages.delete(
+                peer_id=peer_id,
+                cmids=[message.conversation_message_id],
+                delete_for_all=True,
+            )
+        except Exception as e:
+            print(f"Не удалось удалить постороннее сообщение: {e}")
+
+        await send_and_delete(
+            message,
+            f"⚠️ {mention}, в этот чат принимаются только ссылки на посты, фото, видео или клипы ВКонтакте.",
+        )
         return
 
+    # --- ПРОВЕРКА ЛАЙКОВ НА ПРЕДЫДУЩИХ ПУБЛИКАЦИЯХ ---
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute(
             """
@@ -200,7 +240,7 @@ async def handle_chat_message(message: Message):
             links_text = "\n".join(f"👉 {link}" for link in missing_likes)
             await send_and_delete(
                 message,
-                f"❌ [id{user_id}|Вы] не поставили лайки на предыдущие публикации!\n"
+                f"❌ {mention}, вы не поставили лайки на предыдущие публикации!\n"
                 f"Чтобы отправить свою ссылку, сначала лайкните эти записи:\n\n{links_text}",
             )
             return
@@ -213,7 +253,7 @@ async def handle_chat_message(message: Message):
 
     await send_and_delete(
         message,
-        f"✅ [id{user_id}|Публикация] принята в очередь! Участники, не забудьте поддержать лайком.",
+        f"✅ {mention}, ваша публикация принята в очередь! Участники, не забудьте поддержать лайком.",
     )
 
 
