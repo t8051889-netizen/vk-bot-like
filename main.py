@@ -12,7 +12,10 @@ bot = Bot(token=GROUP_TOKEN)
 user_api = API(token=USER_TOKEN)
 DB_NAME = "likes_bot.db"
 
-POST_REGEX = re.compile(r"wall(-?\d+)_(\d+)")
+# Ищем полную ссылку на пост (включая vk.ru, vk.com, ://vk.com и любые параметры)
+FULL_URL_REGEX = re.compile(r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/wall(-?\d+)_(\d+)[^\s]*)")
+# Запасной поиск, если скинули без https:// (просто ://vk.com)
+SHORT_POST_REGEX = re.compile(r"wall(-?\d+)_(\d+)")
 
 
 async def init_db():
@@ -36,14 +39,22 @@ async def handle_chat_message(message: Message):
         return
 
     text = message.text or ""
-    match = POST_REGEX.search(text)
+    full_match = FULL_URL_REGEX.search(text)
+    short_match = SHORT_POST_REGEX.search(text)
 
     owner_id, item_id, post_url = None, None, None
-    if match:
-        owner_id = int(match.group(1))
-        item_id = int(match.group(2))
+
+    if full_match:
+        # Сохраняем точь-в-точь ссылку пользователя
+        post_url = full_match.group(1)
+        owner_id = int(full_match.group(2))
+        item_id = int(full_match.group(3))
+    elif short_match:
+        owner_id = int(short_match.group(1))
+        item_id = int(short_match.group(2))
         post_url = f"https://vk.com{owner_id}_{item_id}"
     elif message.attachments:
+        # Если пост переслали репостом (вложением), формируем стандартную ссылку
         for att in message.attachments:
             if att.wall:
                 owner_id = att.wall.owner_id
@@ -88,9 +99,8 @@ async def handle_chat_message(message: Message):
                     liked = getattr(raw_res, "liked", 0)
 
                 if int(liked) == 0:
-                    # Формируем гарантированно рабочую ссылку заново из ID
-                    clean_url = f"https://vk.com{p_owner}_{p_item}"
-                    missing_likes.append(clean_url)
+                    # Берем из базы оригинальную ссылку пользователя
+                    missing_likes.append(p_url)
             except Exception as e:
                 await message.answer(f"⚠️ Ошибка API при проверке: {e}")
                 return
