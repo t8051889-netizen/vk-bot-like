@@ -14,14 +14,11 @@ bot = Bot(token=GROUP_TOKEN)
 user_api = API(token=USER_TOKEN)
 DB_NAME = "likes_bot.db"
 
-# Поиск полной ссылки на пост, фото или клип (vk.com, vk.ru, ://vk.com и др.)
 FULL_URL_REGEX = re.compile(
     r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(wall|photo|clip)(-?\d+)_(\d+)[^\s]*)"
 )
-# Запасной поиск короткой ссылки без https://
 SHORT_ITEM_REGEX = re.compile(r"(wall|photo|clip)(-?\d+)_(\d+)")
 
-# Сопоставление префикса ссылки с типом объекта для метода likes.isLiked в API ВК
 TYPE_MAP = {
     "wall": "post",
     "photo": "photo",
@@ -42,7 +39,6 @@ async def init_db():
                 url TEXT
             )
         """)
-        # Добавляем колонку item_type, если база осталась от старой версии кода
         try:
             await db.execute("ALTER TABLE posts ADD COLUMN item_type TEXT DEFAULT 'post'")
         except Exception:
@@ -70,7 +66,19 @@ async def _delete_later(peer_id: int, cmid: int, delay: int):
             delete_for_all=True,
         )
     except Exception as e:
-        print(f"Не удалось автоудалить сообщение бота: {e}")
+        print(f"Не удалось автоудалить сообщение: {e}")
+
+
+async def is_chat_admin(peer_id: int, user_id: int) -> bool:
+    """Проверяет, является ли пользователь админом или создателем беседы."""
+    try:
+        members = await bot.api.messages.get_conversation_members(peer_id=peer_id)
+        for item in members.items:
+            if item.member_id == user_id:
+                return bool(getattr(item, "is_admin", False) or getattr(item, "is_owner", False))
+    except Exception as e:
+        print(f"Ошибка проверки прав администратора: {e}")
+    return False
 
 
 @bot.on.chat_message()
@@ -78,7 +86,28 @@ async def handle_chat_message(message: Message):
     if message.from_id < 0:
         return
 
-    text = message.text or ""
+    text = (message.text or "").strip()
+    peer_id = message.peer_id
+    user_id = message.from_id
+
+    # --- КОМАНДА !сброс ДЛЯ АДМИНОВ И СОЗДАТЕЛЕЙ ---
+    if text.lower() == "!сброс":
+        if await is_chat_admin(peer_id, user_id):
+            async with aiosqlite.connect(DB_NAME) as db:
+                await db.execute("DELETE FROM posts WHERE peer_id = ?", (peer_id,))
+                await db.commit()
+
+            # Планируем удаление самой команды админа через 5 минут
+            asyncio.create_task(
+                _delete_later(peer_id, message.conversation_message_id, DELETE_DELAY)
+            )
+            await send_and_delete(
+                message,
+                f"🧹 [id{user_id}|Администратор] очистил очередь! Список публикаций для проверки пуст.",
+            )
+        return
+
+    # --- ОБРАБОТКА ССЫЛОК И ВЛОЖЕНИЙ ---
     full_match = FULL_URL_REGEX.search(text)
     short_match = SHORT_ITEM_REGEX.search(text)
 
@@ -97,7 +126,6 @@ async def handle_chat_message(message: Message):
         item_id = int(short_match.group(3))
         post_url = f"https://vk.com{prefix}{owner_id}_{item_id}"
     elif message.attachments:
-        # Проверка репостов-вложений (пост, фото или видео/клип)
         for att in message.attachments:
             if att.wall:
                 item_type = "post"
@@ -120,9 +148,6 @@ async def handle_chat_message(message: Message):
 
     if not item_type or not owner_id or not item_id:
         return
-
-    peer_id = message.peer_id
-    user_id = message.from_id
 
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute(
