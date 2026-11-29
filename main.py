@@ -7,6 +7,7 @@ from vkbottle.bot import Bot, Message
 
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
+TARGET_PEER_ID = 2000000092
 REQUIRED_LIKES = 10
 DELETE_DELAY = 300          # 300 секунд = 5 минут для уведомлений
 WELCOME_DELETE_DELAY = 120  # 120 секунд = 2 минуты для приветствия новичков
