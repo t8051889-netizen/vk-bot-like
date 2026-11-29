@@ -7,7 +7,11 @@ from vkbottle.bot import Bot, Message
 
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
+
+# Укажите здесь ID нужного чата (например, 2000000001).
+# Пока стоит 0, бот работает везде, чтобы вы могли узнать ID чата командой !айди
 TARGET_PEER_ID = 0
+
 REQUIRED_LIKES = 10
 DELETE_DELAY = 300          # 300 секунд = 5 минут для уведомлений
 WELCOME_DELETE_DELAY = 120  # 120 секунд = 2 минуты для приветствия новичков
@@ -99,12 +103,27 @@ async def is_chat_admin(peer_id: int, user_id: int) -> bool:
 
 @bot.on.chat_message()
 async def handle_chat_message(message: Message):
+    if message.from_id < 0:
+        return
+
+    text = (message.text or "").strip()
+    peer_id = message.peer_id
+    user_id = message.from_id
+
+    # --- КОМАНДА !айди ДЛЯ ОПРЕДЕЛЕНИЯ НОМЕРА ЧАТА ---
+    if "!айди" in text.lower():
+        await message.answer(f"🆔 ID этого чата (TARGET_PEER_ID): {peer_id}")
+        return
+
+    # --- ФИЛЬТР ПО КОНКРЕТНОМУ ЧАТУ ---
+    if TARGET_PEER_ID != 0 and peer_id != TARGET_PEER_ID:
+        return
+
     # --- ПРИВЕТСТВИЕ НОВЫХ УЧАСТНИКОВ ---
     if message.action:
         action_type = getattr(message.action.type, "value", str(message.action.type))
         if action_type in ("chat_invite_user", "chat_invite_user_by_link"):
             new_member_id = getattr(message.action, "member_id", None) or message.from_id
-            # Игнорируем приглашение самого бота или других сообществ
             if new_member_id and new_member_id > 0:
                 new_mention = await get_user_mention(new_member_id)
                 await send_and_delete(
@@ -115,17 +134,10 @@ async def handle_chat_message(message: Message):
                 )
         return
 
-    # Игнорируем сообщения от самого бота и других сообществ
-    if message.from_id < 0:
-        return
-
-    text = (message.text or "").strip()
-    peer_id = message.peer_id
-    user_id = message.from_id
     mention = await get_user_mention(user_id)
 
     # --- КОМАНДА !сброс ДЛЯ АДМИНОВ И СОЗДАТЕЛЕЙ ---
-    if text.lower() == "!сброс":
+    if "!сброс" in text.lower():
         if await is_chat_admin(peer_id, user_id):
             async with aiosqlite.connect(DB_NAME) as db:
                 await db.execute("DELETE FROM posts WHERE peer_id = ?", (peer_id,))
@@ -181,7 +193,6 @@ async def handle_chat_message(message: Message):
 
     # --- ЕСЛИ В СООБЩЕНИИ НЕТ ССЫЛКИ НА ПОСТ/ФОТО/ВИДЕО/КЛИП ---
     if not item_type or not owner_id or not item_id:
-        # Сообщения от администраторов и создателя чата не удаляем
         if await is_chat_admin(peer_id, user_id):
             return
 
@@ -265,7 +276,7 @@ async def handle_chat_message(message: Message):
 
     await send_and_delete(
         message,
-        f"✅ {mention}, ваша публикация принята в очередь! Участники, не забудьте поддержать лайком.",
+        f"✅ {mention}, ваша публикация принята в очередь!",
     )
 
 
