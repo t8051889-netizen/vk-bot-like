@@ -8,17 +8,16 @@ from vkbottle.bot import Bot, Message
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
 REQUIRED_LIKES = 10
-DELETE_DELAY = 300  # 300 секунд = 5 минут
+DELETE_DELAY = 300          # 300 секунд = 5 минут для уведомлений
+WELCOME_DELETE_DELAY = 120  # 120 секунд = 2 минуты для приветствия новичков
 
 bot = Bot(token=GROUP_TOKEN)
 user_api = API(token=USER_TOKEN)
 DB_NAME = "likes_bot.db"
 
-# Поиск полной ссылки на пост, фото, видео или клип
 FULL_URL_REGEX = re.compile(
     r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(wall|photo|clip|video)(-?\d+)_(\d+)[^\s]*)"
 )
-# Запасной поиск короткой ссылки без https://
 SHORT_ITEM_REGEX = re.compile(r"(wall|photo|clip|video)(-?\d+)_(\d+)")
 
 TYPE_MAP = {
@@ -53,7 +52,7 @@ async def get_user_mention(user_id: int) -> str:
     """Возвращает кликабельное имя и фамилию пользователя вида [id123|Имя Фамилия]."""
     try:
         users = await bot.api.users.get(user_ids=[user_id])
-        if users:
+        if users and len(users) > 0:
             first_name = users[0].first_name
             last_name = users[0].last_name
             return f"[id{user_id}|{first_name} {last_name}]"
@@ -99,12 +98,24 @@ async def is_chat_admin(peer_id: int, user_id: int) -> bool:
 
 @bot.on.chat_message()
 async def handle_chat_message(message: Message):
-    # Игнорируем сообщения от самого бота и других сообществ
-    if message.from_id < 0:
+    # --- ПРИВЕТСТВИЕ НОВЫХ УЧАСТНИКОВ ---
+    if message.action:
+        action_type = getattr(message.action.type, "value", str(message.action.type))
+        if action_type in ("chat_invite_user", "chat_invite_user_by_link"):
+            new_member_id = getattr(message.action, "member_id", None) or message.from_id
+            # Игнорируем приглашение самого бота или других сообществ
+            if new_member_id and new_member_id > 0:
+                new_mention = await get_user_mention(new_member_id)
+                await send_and_delete(
+                    message,
+                    f"👋 Добро пожаловать в чат взаимного продвижения, {new_mention}!\n\n"
+                    f"📌 Все подробные правила работы чата находятся в закреплённом сообщении сверху — обязательно ознакомьтесь с ними перед отправкой ссылки.",
+                    delay=WELCOME_DELETE_DELAY,
+                )
         return
 
-    # Игнорируем системные уведомления ВК (вход/выход участников, закреп и т.д.)
-    if message.action:
+    # Игнорируем сообщения от самого бота и других сообществ
+    if message.from_id < 0:
         return
 
     text = (message.text or "").strip()
@@ -169,7 +180,7 @@ async def handle_chat_message(message: Message):
 
     # --- ЕСЛИ В СООБЩЕНИИ НЕТ ССЫЛКИ НА ПОСТ/ФОТО/ВИДЕО/КЛИП ---
     if not item_type or not owner_id or not item_id:
-        # Сообщения от администраторов и создателя чата не трогаем
+        # Сообщения от администраторов и создателя чата не удаляем
         if await is_chat_admin(peer_id, user_id):
             return
 
