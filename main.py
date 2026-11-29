@@ -13,7 +13,7 @@ from vkbottle.bot import Bot, Message
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
 
-TARGET_PEER_ID = 0          # ID чата (0 = работает везде; укажите ID беседы для привязки)
+TARGET_PEER_ID = 2000000014 # ID чата (0 = работает везде; укажите ID беседы для привязки)
 REQUIRED_LIKES = 10         # Сколько последних постов нужно лайкнуть (макс. 25 для execute)
 MAX_DB_POSTS = 100          # Лимит записей в базе данных на один чат
 DELETE_DELAY = 300          # Через сколько секунд удалять ответы бота (300 сек = 5 мин)
