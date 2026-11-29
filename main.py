@@ -4,7 +4,6 @@ import aiosqlite
 from vkbottle import API
 from vkbottle.bot import Bot, Message
 
-# --- НАСТРОЙКИ ---
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
 REQUIRED_LIKES = 3  # Сколько последних постов нужно лайкнуть перед отправкой своего
