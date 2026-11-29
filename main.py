@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import aiosqlite
@@ -6,16 +7,26 @@ from vkbottle.bot import Bot, Message
 
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
-REQUIRED_LIKES = 3
+REQUIRED_LIKES = 10
+DELETE_DELAY = 300  # 300 секунд = 5 минут
 
 bot = Bot(token=GROUP_TOKEN)
 user_api = API(token=USER_TOKEN)
 DB_NAME = "likes_bot.db"
 
-# Ищем полную ссылку на пост (включая vk.ru, vk.com, ://vk.com и любые параметры)
-FULL_URL_REGEX = re.compile(r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/wall(-?\d+)_(\d+)[^\s]*)")
-# Запасной поиск, если скинули без https:// (просто ://vk.com)
-SHORT_POST_REGEX = re.compile(r"wall(-?\d+)_(\d+)")
+# Поиск полной ссылки на пост, фото или клип (vk.com, vk.ru, ://vk.com и др.)
+FULL_URL_REGEX = re.compile(
+    r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(wall|photo|clip)(-?\d+)_(\d+)[^\s]*)"
+)
+# Запасной поиск короткой ссылки без https://
+SHORT_ITEM_REGEX = re.compile(r"(wall|photo|clip)(-?\d+)_(\d+)")
+
+# Сопоставление префикса ссылки с типом объекта для метода likes.isLiked в API ВК
+TYPE_MAP = {
+    "wall": "post",
+    "photo": "photo",
+    "clip": "video",
+}
 
 
 async def init_db():
@@ -24,13 +35,42 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 peer_id INTEGER,
+                item_type TEXT,
                 owner_id INTEGER,
                 item_id INTEGER,
                 author_id INTEGER,
                 url TEXT
             )
         """)
+        # Добавляем колонку item_type, если база осталась от старой версии кода
+        try:
+            await db.execute("ALTER TABLE posts ADD COLUMN item_type TEXT DEFAULT 'post'")
+        except Exception:
+            pass
         await db.commit()
+
+
+async def send_and_delete(message: Message, text: str, delay: int = DELETE_DELAY):
+    """Отправляет ответ от имени бота и удаляет его через заданное время."""
+    try:
+        sent_msg = await message.answer(text)
+        cmid = getattr(sent_msg, "conversation_message_id", None)
+        if cmid:
+            asyncio.create_task(_delete_later(message.peer_id, cmid, delay))
+    except Exception as e:
+        print(f"Ошибка отправки сообщения: {e}")
+
+
+async def _delete_later(peer_id: int, cmid: int, delay: int):
+    await asyncio.sleep(delay)
+    try:
+        await bot.api.messages.delete(
+            peer_id=peer_id,
+            cmids=[cmid],
+            delete_for_all=True,
+        )
+    except Exception as e:
+        print(f"Не удалось автоудалить сообщение бота: {e}")
 
 
 @bot.on.chat_message()
@@ -40,29 +80,45 @@ async def handle_chat_message(message: Message):
 
     text = message.text or ""
     full_match = FULL_URL_REGEX.search(text)
-    short_match = SHORT_POST_REGEX.search(text)
+    short_match = SHORT_ITEM_REGEX.search(text)
 
-    owner_id, item_id, post_url = None, None, None
+    item_type, owner_id, item_id, post_url = None, None, None, None
 
     if full_match:
-        # Сохраняем точь-в-точь ссылку пользователя
         post_url = full_match.group(1)
-        owner_id = int(full_match.group(2))
-        item_id = int(full_match.group(3))
+        prefix = full_match.group(2)
+        item_type = TYPE_MAP[prefix]
+        owner_id = int(full_match.group(3))
+        item_id = int(full_match.group(4))
     elif short_match:
-        owner_id = int(short_match.group(1))
-        item_id = int(short_match.group(2))
-        post_url = f"https://vk.com{owner_id}_{item_id}"
+        prefix = short_match.group(1)
+        item_type = TYPE_MAP[prefix]
+        owner_id = int(short_match.group(2))
+        item_id = int(short_match.group(3))
+        post_url = f"https://vk.com{prefix}{owner_id}_{item_id}"
     elif message.attachments:
-        # Если пост переслали репостом (вложением), формируем стандартную ссылку
+        # Проверка репостов-вложений (пост, фото или видео/клип)
         for att in message.attachments:
             if att.wall:
+                item_type = "post"
                 owner_id = att.wall.owner_id
                 item_id = att.wall.id
-                post_url = f"https://vk.com{owner_id}_{item_id}"
+                post_url = f"https://vk.comwall{owner_id}_{item_id}"
+                break
+            elif att.photo:
+                item_type = "photo"
+                owner_id = att.photo.owner_id
+                item_id = att.photo.id
+                post_url = f"https://vk.comphoto{owner_id}_{item_id}"
+                break
+            elif att.video:
+                item_type = "video"
+                owner_id = att.video.owner_id
+                item_id = att.video.id
+                post_url = f"https://vk.comclip{owner_id}_{item_id}"
                 break
 
-    if not owner_id or not item_id:
+    if not item_type or not owner_id or not item_id:
         return
 
     peer_id = message.peer_id
@@ -71,23 +127,23 @@ async def handle_chat_message(message: Message):
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute(
             """
-            SELECT owner_id, item_id, url FROM posts 
+            SELECT COALESCE(item_type, 'post'), owner_id, item_id, url FROM posts 
             WHERE peer_id = ? AND author_id != ? 
             ORDER BY id DESC LIMIT ?
             """,
             (peer_id, user_id, REQUIRED_LIKES),
         )
-        recent_posts = await cursor.fetchall()
+        recent_items = await cursor.fetchall()
 
         missing_likes = []
 
-        for p_owner, p_item, p_url in recent_posts:
+        for p_type, p_owner, p_item, p_url in recent_items:
             try:
                 raw_res = await user_api.request(
                     "likes.isLiked",
                     {
                         "user_id": user_id,
-                        "type": "post",
+                        "type": p_type,
                         "owner_id": p_owner,
                         "item_id": p_item,
                     },
@@ -99,10 +155,9 @@ async def handle_chat_message(message: Message):
                     liked = getattr(raw_res, "liked", 0)
 
                 if int(liked) == 0:
-                    # Берем из базы оригинальную ссылку пользователя
                     missing_likes.append(p_url)
             except Exception as e:
-                await message.answer(f"⚠️ Ошибка API при проверке: {e}")
+                await send_and_delete(message, f"⚠️ Ошибка API при проверке {p_url}: {e}")
                 return
 
         if missing_likes:
@@ -113,23 +168,27 @@ async def handle_chat_message(message: Message):
                     delete_for_all=True,
                 )
             except Exception as e:
-                await message.answer(f"⚠️ Ошибка удаления (проверьте права админа): {e}")
+                await send_and_delete(
+                    message, f"⚠️ Ошибка удаления (проверьте права админа): {e}"
+                )
 
             links_text = "\n".join(f"👉 {link}" for link in missing_likes)
-            await message.answer(
-                f"❌ [id{user_id}|Вы] не поставили лайки на предыдущие посты!\n"
-                f"Чтобы отправить свой пост, сначала лайкните эти записи:\n\n{links_text}"
+            await send_and_delete(
+                message,
+                f"❌ [id{user_id}|Вы] не поставили лайки на предыдущие публикации!\n"
+                f"Чтобы отправить свою ссылку, сначала лайкните эти записи:\n\n{links_text}",
             )
             return
 
         await db.execute(
-            "INSERT INTO posts (peer_id, owner_id, item_id, author_id, url) VALUES (?, ?, ?, ?, ?)",
-            (peer_id, owner_id, item_id, user_id, post_url),
+            "INSERT INTO posts (peer_id, item_type, owner_id, item_id, author_id, url) VALUES (?, ?, ?, ?, ?, ?)",
+            (peer_id, item_type, owner_id, item_id, user_id, post_url),
         )
         await db.commit()
 
-    await message.answer(
-        f"✅ [id{user_id}|Пост] принят в очередь! Участники, не забудьте поддержать лайком."
+    await send_and_delete(
+        message,
+        f"✅ [id{user_id}|Публикация] принята в очередь! Участники, не забудьте поддержать лайком.",
     )
 
 
