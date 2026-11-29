@@ -6,13 +6,12 @@ from vkbottle.bot import Bot, Message
 
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
-REQUIRED_LIKES = 3  # Сколько последних постов нужно лайкнуть перед отправкой своего
+REQUIRED_LIKES = 3
 
 bot = Bot(token=GROUP_TOKEN)
 user_api = API(token=USER_TOKEN)
 DB_NAME = "likes_bot.db"
 
-# Регулярное выражение для поиска ссылок на посты (wall-123_456 или wall123_456)
 POST_REGEX = re.compile(r"wall(-?\d+)_(\d+)")
 
 
@@ -33,14 +32,12 @@ async def init_db():
 
 @bot.on.chat_message()
 async def handle_chat_message(message: Message):
-    # Игнорируем сообщения от самого бота и других групп
     if message.from_id < 0:
         return
 
     text = message.text or ""
     match = POST_REGEX.search(text)
 
-    # Проверяем также пересланные посты (вложения)
     owner_id, item_id, post_url = None, None, None
     if match:
         owner_id = int(match.group(1))
@@ -54,7 +51,6 @@ async def handle_chat_message(message: Message):
                 post_url = f"https://vk.com{owner_id}_{item_id}"
                 break
 
-    # Если в сообщении нет ссылки на пост — ничего не делаем
     if not owner_id or not item_id:
         return
 
@@ -62,7 +58,6 @@ async def handle_chat_message(message: Message):
     user_id = message.from_id
 
     async with aiosqlite.connect(DB_NAME) as db:
-        # Берем последние N постов в этом чате, сделанные ДРУГИМИ пользователями
         cursor = await db.execute(
             """
             SELECT owner_id, item_id, url FROM posts 
@@ -75,28 +70,38 @@ async def handle_chat_message(message: Message):
 
         missing_likes = []
 
-        # Проверяем каждый пост через API ВК
         for p_owner, p_item, p_url in recent_posts:
             try:
-                res = await user_api.likes.is_liked(
-                    user_id=user_id, type="post", owner_id=p_owner, item_id=p_item
+                raw_res = await user_api.request(
+                    "likes.isLiked",
+                    {
+                        "user_id": user_id,
+                        "type": "post",
+                        "owner_id": p_owner,
+                        "item_id": p_item,
+                    },
                 )
-                if res.liked == 0:
+                if isinstance(raw_res, dict):
+                    data = raw_res.get("response", raw_res)
+                    liked = data.get("liked", 0) if isinstance(data, dict) else data
+                else:
+                    liked = getattr(raw_res, "liked", 0)
+
+                if int(liked) == 0:
                     missing_likes.append(p_url)
             except Exception as e:
-                print(f"Ошибка проверки поста {p_url}: {e}")
+                await message.answer(f"⚠️ Ошибка API при проверке {p_url}: {e}")
+                return
 
-        # Если есть пропущенные лайки
         if missing_likes:
             try:
-                # Удаляем сообщение пользователя из чата
                 await bot.api.messages.delete(
                     peer_id=peer_id,
                     cmids=[message.conversation_message_id],
                     delete_for_all=True,
                 )
             except Exception as e:
-                print(f"Не удалось удалить сообщение (возможно, бот не админ): {e}")
+                await message.answer(f"⚠️ Ошибка удаления (проверьте права админа): {e}")
 
             links_text = "\n".join(f"👉 {link}" for link in missing_likes)
             await message.answer(
@@ -105,7 +110,6 @@ async def handle_chat_message(message: Message):
             )
             return
 
-        # Если все лайки стоят — сохраняем новый пост в базу
         await db.execute(
             "INSERT INTO posts (peer_id, owner_id, item_id, author_id, url) VALUES (?, ?, ?, ?, ?)",
             (peer_id, owner_id, item_id, user_id, post_url),
@@ -113,7 +117,7 @@ async def handle_chat_message(message: Message):
         await db.commit()
 
     await message.answer(
-        f"✅ [id{user_id}|Пост] принят в очередь! Участники, не забудьте поддержать лайком."
+        f"✅ [id{user_id}|Пост] принят в очередь! (Проверено постов: {len(recent_posts)})"
     )
 
 
