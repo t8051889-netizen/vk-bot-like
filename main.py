@@ -7,19 +7,25 @@ import re
 import time
 import aiosqlite
 
-# --- ПАТЧ ДЛЯ VKBOTTLE: ИГНОРИРОВАНИЕ НОВЫХ ТИПОВ РАЗМЕРОВ ФОТО ОТ VK API ---
+# --- ЖЕЛЕЗОБЕТОННЫЙ ПАТЧ ДЛЯ PYDANTIC V1 + VKBOTTLE ---
+# Перехватывает любые новые строковые значения Enum от VK API (новые типы размеров фото и др.),
+# чтобы библиотека vkbottle не падала с ValidationError до попадания сообщения в хендлер.
 try:
-    from vkbottle_types.objects import PhotosPhotoSizesType
+    import pydantic.validators
 
-    def _missing_photo_size(cls, value):
-        obj = str.__new__(cls, value)
-        obj._name_ = f"UNKNOWN_{value}"
-        obj._value_ = value
-        return obj
+    _orig_enum_validator = pydantic.validators.enum_validator
 
-    PhotosPhotoSizesType._missing_ = classmethod(_missing_photo_size)
+    def _patched_enum_validator(val, field, config):
+        try:
+            return _orig_enum_validator(val, field, config)
+        except Exception:
+            if isinstance(val, str):
+                return val
+            raise
+
+    pydantic.validators.enum_validator = _patched_enum_validator
 except Exception as patch_err:
-    print(f"Не удалось применить патч PhotosPhotoSizesType: {patch_err}")
+    print(f"Не удалось применить патч pydantic.validators: {patch_err}")
 
 from vkbottle import API
 from vkbottle.bot import Bot, Message
@@ -103,7 +109,7 @@ async def startup_tasks():
     await db_conn.commit()
 
     asyncio.create_task(background_maintenance_loop())
-    print("Бот запущен в оптимизированном режиме (патч размеров фото + защита от дублей).")
+    print("Бот запущен в оптимизированном режиме (патч Pydantic + защита от дублей).")
 
 
 async def background_maintenance_loop():
