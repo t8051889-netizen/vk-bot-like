@@ -6,29 +6,40 @@ import os
 import re
 import time
 import aiosqlite
-
-# --- ЖЕЛЕЗОБЕТОННЫЙ ПАТЧ ДЛЯ PYDANTIC V1 + VKBOTTLE ---
-# Перехватывает любые новые строковые значения Enum от VK API (новые типы размеров фото и др.),
-# чтобы библиотека vkbottle не падала с ValidationError до попадания сообщения в хендлер.
-try:
-    import pydantic.validators
-
-    _orig_enum_validator = pydantic.validators.enum_validator
-
-    def _patched_enum_validator(val, field, config):
-        try:
-            return _orig_enum_validator(val, field, config)
-        except Exception:
-            if isinstance(val, str):
-                return val
-            raise
-
-    pydantic.validators.enum_validator = _patched_enum_validator
-except Exception as patch_err:
-    print(f"Не удалось применить патч pydantic.validators: {patch_err}")
-
 from vkbottle import API
 from vkbottle.bot import Bot, Message
+from vkbottle.dispatch.views.bot.message import BotMessageView
+
+# --- ЖЕЛЕЗОБЕТОННЫЙ ПАТЧ ДЛЯ VKBOTTLE: ОЧИСТКА НЕИЗВЕСТНЫХ РАЗМЕРОВ ФОТО ДО ВАЛИДАЦИИ PYDANTIC ---
+ALLOWED_PHOTO_SIZES = {
+    "s", "m", "x", "o", "p", "q", "r", "k", "l", "y", "z", "c", "w",
+    "a", "b", "e", "i", "d", "j", "temp", "h", "g", "n", "f", "max"
+}
+
+
+def _sanitize_vk_object(obj):
+    if isinstance(obj, dict):
+        if "sizes" in obj and isinstance(obj["sizes"], list):
+            obj["sizes"] = [
+                sz for sz in obj["sizes"]
+                if not isinstance(sz, dict) or sz.get("type") in ALLOWED_PHOTO_SIZES
+            ]
+        for v in obj.values():
+            _sanitize_vk_object(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _sanitize_vk_object(item)
+
+
+_orig_get_message = BotMessageView.get_message
+
+
+async def _patched_get_message(self, event, ctx_api, replace_mention):
+    _sanitize_vk_object(event)
+    return await _orig_get_message(self, event, ctx_api, replace_mention)
+
+
+BotMessageView.get_message = _patched_get_message
 
 # --- НАСТРОЙКИ БОТА (МОЖНО МЕНЯТЬ ПОД СВОИ ЗАДАЧИ) ---
 GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
@@ -109,7 +120,7 @@ async def startup_tasks():
     await db_conn.commit()
 
     asyncio.create_task(background_maintenance_loop())
-    print("Бот запущен в оптимизированном режиме (патч Pydantic + защита от дублей).")
+    print("Бот запущен в оптимизированном режиме (очистка фото + защита от дублей).")
 
 
 async def background_maintenance_loop():
@@ -248,7 +259,6 @@ async def check_likes_via_execute(user_id: int, items: list[tuple]) -> list[str]
     else:
         result_list = list(raw_res) if raw_res else []
 
-    # Дополнительная страховка от дублей ссылок с сохранением порядка
     seen = set()
     unique_missing = []
     for url in result_list:
