@@ -6,6 +6,21 @@ import os
 import re
 import time
 import aiosqlite
+
+# --- ПАТЧ ДЛЯ VKBOTTLE: ИГНОРИРОВАНИЕ НОВЫХ ТИПОВ РАЗМЕРОВ ФОТО ОТ VK API ---
+try:
+    from vkbottle_types.objects import PhotosPhotoSizesType
+
+    def _missing_photo_size(cls, value):
+        obj = str.__new__(cls, value)
+        obj._name_ = f"UNKNOWN_{value}"
+        obj._value_ = value
+        return obj
+
+    PhotosPhotoSizesType._missing_ = classmethod(_missing_photo_size)
+except Exception as patch_err:
+    print(f"Не удалось применить патч PhotosPhotoSizesType: {patch_err}")
+
 from vkbottle import API
 from vkbottle.bot import Bot, Message
 
@@ -14,7 +29,7 @@ GROUP_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("GROUP_TOKEN")
 USER_TOKEN = os.getenv("USER_TOKEN")
 
 TARGET_PEER_ID = 2000000014 # ID чата (0 = работает везде; укажите ID беседы для привязки)
-REQUIRED_LIKES = 10         # Сколько последних постов нужно лайкнуть (макс. 25 для execute)
+REQUIRED_LIKES = 10         # Сколько последних уникальных постов нужно лайкнуть (макс. 25 для execute)
 MAX_DB_POSTS = 100          # Лимит записей в базе данных на один чат
 DELETE_DELAY = 300          # Через сколько секунд удалять ответы бота (300 сек = 5 мин)
 WELCOME_DELETE_DELAY = 120  # Через сколько секунд удалять приветствие (120 сек = 2 мин)
@@ -30,14 +45,17 @@ bot = Bot(token=GROUP_TOKEN)
 user_api = API(token=USER_TOKEN)
 DB_NAME = "likes_bot.db"
 
-# Глобальное единое подключение к БД (вместо переоткрытия на каждое сообщение)
+# Глобальное единое подключение к БД
 db_conn: aiosqlite.Connection | None = None
 
-# Единая лёгкая очередь автоудаления: список кортежей (peer_id, cmid, delete_at_timestamp)
+# Единая лёгкая очередь автоудаления: (peer_id, cmid, delete_at_timestamp)
 delete_queue: list[tuple[int, int, float]] = []
 
 # Кэш имён пользователей: {user_id: (mention_str, expires_at)}
 user_mention_cache: dict[int, tuple[str, float]] = {}
+
+# Кэш недавно обработанных сообщений для защиты от дублей событий: {(peer_id, cmid): expires_at}
+processed_messages: dict[tuple[int, int], float] = {}
 
 FULL_URL_REGEX = re.compile(
     r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(wall|photo|clip|video)(-?\d+)_(\d+)[^\s]*)"
@@ -53,7 +71,7 @@ TYPE_MAP = {
 
 
 async def startup_tasks():
-    """Инициализация единого подключения к БД и запуск фонового сборщика."""
+    """Инициализация единого подключения к БД, очистка старых дублей и запуск фонового сборщика."""
     global db_conn
     db_conn = await aiosqlite.connect(DB_NAME)
     await db_conn.execute("PRAGMA journal_mode=WAL;")
@@ -72,11 +90,20 @@ async def startup_tasks():
         await db_conn.execute("ALTER TABLE posts ADD COLUMN item_type TEXT DEFAULT 'post'")
     except Exception:
         pass
+
+    # Удаляем уже накопившиеся в базе дубликаты постов, оставляя только самую свежую запись
+    await db_conn.execute("""
+        DELETE FROM posts
+        WHERE id NOT IN (
+            SELECT MAX(id)
+            FROM posts
+            GROUP BY peer_id, COALESCE(item_type, 'post'), owner_id, item_id
+        )
+    """)
     await db_conn.commit()
 
-    # Запускаем единственный фоновый цикл удаления и очистки памяти
     asyncio.create_task(background_maintenance_loop())
-    print("Бот запущен в оптимизированном режиме (execute + единая очередь удаления).")
+    print("Бот запущен в оптимизированном режиме (патч размеров фото + защита от дублей).")
 
 
 async def background_maintenance_loop():
@@ -114,7 +141,13 @@ async def background_maintenance_loop():
             for uid in expired_users:
                 del user_mention_cache[uid]
 
-        # 3. Принудительная сборка мусора Python для удержания низкого уровня RAM
+        # 3. Очистка кэша обработанных сообщений
+        if processed_messages:
+            expired_msgs = [key for key, exp in processed_messages.items() if now >= exp]
+            for key in expired_msgs:
+                del processed_messages[key]
+
+        # 4. Принудительная сборка мусора Python
         gc.collect()
 
 
@@ -163,7 +196,7 @@ async def is_chat_admin(peer_id: int, user_id: int) -> bool:
 async def check_likes_via_execute(user_id: int, items: list[tuple]) -> list[str]:
     """
     Проверяет сразу все посты/фото/клипы из списка за ОДИН запрос API VK (метод execute).
-    Возвращает список URL, на которых не стоит лайк.
+    Возвращает список уникальных URL, на которых не стоит лайк.
     """
     if not items:
         return []
@@ -205,9 +238,18 @@ async def check_likes_via_execute(user_id: int, items: list[tuple]) -> list[str]
         if "execute_errors" in raw_res and raw_res["execute_errors"]:
             err = raw_res["execute_errors"][0]
             raise RuntimeError(f"{err.get('error_msg', 'Ошибка доступа к записи')}")
-        return raw_res.get("response", [])
+        result_list = raw_res.get("response", [])
+    else:
+        result_list = list(raw_res) if raw_res else []
 
-    return list(raw_res) if raw_res else []
+    # Дополнительная страховка от дублей ссылок с сохранением порядка
+    seen = set()
+    unique_missing = []
+    for url in result_list:
+        if url not in seen:
+            seen.add(url)
+            unique_missing.append(url)
+    return unique_missing
 
 
 @bot.on.chat_message()
@@ -215,8 +257,18 @@ async def handle_chat_message(message: Message):
     if message.from_id < 0 or db_conn is None:
         return
 
-    text = (message.text or "").strip()
     peer_id = message.peer_id
+    cmid = message.conversation_message_id
+
+    # Защита от повторной обработки одного и того же сообщения
+    if cmid:
+        msg_key = (peer_id, cmid)
+        now = time.time()
+        if msg_key in processed_messages and processed_messages[msg_key] > now:
+            return
+        processed_messages[msg_key] = now + 60
+
+    text = (message.text or "").strip()
     user_id = message.from_id
 
     # --- КОМАНДА !айди ДЛЯ ОПРЕДЕЛЕНИЯ НОМЕРА ЧАТА ---
@@ -251,9 +303,8 @@ async def handle_chat_message(message: Message):
             await db_conn.execute("DELETE FROM posts WHERE peer_id = ?", (peer_id,))
             await db_conn.commit()
 
-            delete_queue.append(
-                (peer_id, message.conversation_message_id, time.time() + DELETE_DELAY)
-            )
+            if cmid:
+                delete_queue.append((peer_id, cmid, time.time() + DELETE_DELAY))
             await send_and_enqueue_delete(
                 message,
                 f"🧹 {mention} очистил(а) очередь! Список публикаций для проверки пуст.",
@@ -304,14 +355,15 @@ async def handle_chat_message(message: Message):
         if await is_chat_admin(peer_id, user_id):
             return
 
-        try:
-            await bot.api.messages.delete(
-                peer_id=peer_id,
-                cmids=[message.conversation_message_id],
-                delete_for_all=True,
-            )
-        except Exception as e:
-            print(f"Не удалось удалить постороннее сообщение: {e}")
+        if cmid:
+            try:
+                await bot.api.messages.delete(
+                    peer_id=peer_id,
+                    cmids=[cmid],
+                    delete_for_all=True,
+                )
+            except Exception as e:
+                print(f"Не удалось удалить постороннее сообщение (cmid={cmid}): {e}")
 
         await send_and_enqueue_delete(
             message,
@@ -319,12 +371,15 @@ async def handle_chat_message(message: Message):
         )
         return
 
-    # --- ПРОВЕРКА ЛАЙКОВ ЗА ОДИН ЗАПРОС EXECUTE ---
+    # --- ПРОВЕРКА ЛАЙКОВ ЗА ОДИН ЗАПРОС EXECUTE (ТОЛЬКО УНИКАЛЬНЫЕ ПОСТЫ) ---
     cursor = await db_conn.execute(
         """
-        SELECT COALESCE(item_type, 'post'), owner_id, item_id, url FROM posts 
+        SELECT COALESCE(item_type, 'post'), owner_id, item_id, MAX(url)
+        FROM posts 
         WHERE peer_id = ? AND author_id != ? 
-        ORDER BY id DESC LIMIT ?
+        GROUP BY COALESCE(item_type, 'post'), owner_id, item_id
+        ORDER BY MAX(id) DESC 
+        LIMIT ?
         """,
         (peer_id, user_id, REQUIRED_LIKES),
     )
@@ -337,14 +392,15 @@ async def handle_chat_message(message: Message):
         return
 
     if missing_likes:
-        try:
-            await bot.api.messages.delete(
-                peer_id=peer_id,
-                cmids=[message.conversation_message_id],
-                delete_for_all=True,
-            )
-        except Exception as e:
-            print(f"Не удалось удалить сообщение без лайков: {e}")
+        if cmid:
+            try:
+                await bot.api.messages.delete(
+                    peer_id=peer_id,
+                    cmids=[cmid],
+                    delete_for_all=True,
+                )
+            except Exception as e:
+                print(f"Не удалось удалить сообщение без лайков (cmid={cmid}): {e}")
 
         links_text = "\n".join(f"👉 {link}" for link in missing_likes)
         await send_and_enqueue_delete(
@@ -354,7 +410,14 @@ async def handle_chat_message(message: Message):
         )
         return
 
-    # --- СОХРАНЕНИЕ В БАЗУ И АВТООЧИСТКА ЗАПИСЕЙ СТАРШЕ MAX_DB_POSTS ---
+    # --- СОХРАНЕНИЕ В БАЗУ БЕЗ ДУБЛИРОВАНИЯ И АВТООЧИСТКА ---
+    await db_conn.execute(
+        """
+        DELETE FROM posts 
+        WHERE peer_id = ? AND COALESCE(item_type, 'post') = ? AND owner_id = ? AND item_id = ?
+        """,
+        (peer_id, item_type, owner_id, item_id),
+    )
     await db_conn.execute(
         "INSERT INTO posts (peer_id, item_type, owner_id, item_id, author_id, url) VALUES (?, ?, ?, ?, ?, ?)",
         (peer_id, item_type, owner_id, item_id, user_id, post_url),
