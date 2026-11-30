@@ -117,7 +117,7 @@ async def startup_tasks():
     await db_conn.commit()
 
     asyncio.create_task(background_maintenance_loop())
-    print("Бот запущен в оптимизированном режиме (патч размеров фото + защита от дублей).")
+    print("Бот запущен в оптимизированном режиме (защита от приватных профилей + очистка фото).")
 
 
 async def background_maintenance_loop():
@@ -184,6 +184,21 @@ async def get_user_mention(user_id: int) -> str:
     return f"[id{user_id}|Участник]"
 
 
+async def is_user_profile_closed(user_id: int) -> bool:
+    """Проверяет через user_api, закрыт ли профиль отправителя и есть ли к нему доступ."""
+    try:
+        res = await user_api.request("users.get", {"user_ids": user_id})
+        users_list = res.get("response", res) if isinstance(res, dict) else res
+        if users_list and isinstance(users_list, list):
+            u = users_list[0]
+            is_closed = bool(u.get("is_closed", False))
+            can_access = bool(u.get("can_access_closed", True))
+            return is_closed and not can_access
+    except Exception as e:
+        print(f"Ошибка проверки приватности профиля {user_id}: {e}")
+    return False
+
+
 async def send_and_enqueue_delete(message: Message, text: str, delay: int = DELETE_DELAY):
     """Отправляет ответ и добавляет его ID в общую лёгкую очередь на удаление."""
     try:
@@ -207,13 +222,13 @@ async def is_chat_admin(peer_id: int, user_id: int) -> bool:
     return False
 
 
-async def check_likes_via_execute(user_id: int, items: list[tuple]) -> list[str]:
+async def check_likes_via_execute(user_id: int, items: list[tuple]) -> tuple[list[str], list[tuple]]:
     """
-    Проверяет сразу все посты/фото/клипы из списка за ОДИН запрос API VK (метод execute).
-    Возвращает список уникальных URL, на которых не стоит лайк.
+    Проверяет посты/фото/клипы из списка за ОДИН запрос API VK (метод execute).
+    Возвращает кортеж: (список URL без лайков, список недоступных/закрытых записей в очереди).
     """
     if not items:
-        return []
+        return [], []
 
     js_items = []
     for p_type, p_owner, p_item, p_url in items:
@@ -238,8 +253,12 @@ async def check_likes_via_execute(user_id: int, items: list[tuple]) -> list[str]
             "owner_id": it.owner_id,
             "item_id": it.item_id
         }});
-        if (!res || res.liked == 0) {{
-            missing.push(it.url);
+        if (res) {{
+            if (res.liked == 0) {{
+                missing.push(it.url);
+            }}
+        }} else {{
+            missing.push("__INACCESSIBLE__|" + it.type + "|" + it.owner_id + "|" + it.item_id);
         }}
         i = i + 1;
     }}
@@ -249,20 +268,28 @@ async def check_likes_via_execute(user_id: int, items: list[tuple]) -> list[str]
     raw_res = await user_api.request("execute", {"code": vk_script})
 
     if isinstance(raw_res, dict):
-        if "execute_errors" in raw_res and raw_res["execute_errors"]:
+        # Игнорируем локальные execute_errors от отдельных недоступных постов, если response вернулся
+        if "response" not in raw_res and "execute_errors" in raw_res and raw_res["execute_errors"]:
             err = raw_res["execute_errors"][0]
             raise RuntimeError(f"{err.get('error_msg', 'Ошибка доступа к записи')}")
-        result_list = raw_res.get("response", [])
+        result_list = raw_res.get("response") or []
     else:
         result_list = list(raw_res) if raw_res else []
 
     seen = set()
-    unique_missing = []
-    for url in result_list:
-        if url not in seen:
-            seen.add(url)
-            unique_missing.append(url)
-    return unique_missing
+    unique_missing: list[str] = []
+    inaccessible_items: list[tuple] = []
+
+    for entry in result_list:
+        if isinstance(entry, str) and entry.startswith("__INACCESSIBLE__|"):
+            parts = entry.split("|")
+            if len(parts) == 4:
+                inaccessible_items.append((parts[1], int(parts[2]), int(parts[3])))
+        elif entry not in seen:
+            seen.add(entry)
+            unique_missing.append(entry)
+
+    return unique_missing, inaccessible_items
 
 
 @bot.on.chat_message()
@@ -384,6 +411,26 @@ async def handle_chat_message(message: Message):
         )
         return
 
+    # --- ПРОВЕРКА, НЕ ЗАКРЫТ ЛИ ПРОФИЛЬ ОТПРАВИТЕЛЯ ---
+    if await is_user_profile_closed(user_id):
+        if cmid:
+            try:
+                await bot.api.messages.delete(
+                    peer_id=peer_id,
+                    cmids=[cmid],
+                    delete_for_all=True,
+                )
+            except Exception as e:
+                print(f"Не удалось удалить сообщение от закрытого профиля (cmid={cmid}): {e}")
+
+        await send_and_enqueue_delete(
+            message,
+            f"🔒 {mention}, ваш профиль ВКонтакте закрыт!\n"
+            f"Из-за настроек приватности бот не может проверить ваши лайки на публикациях других участников. "
+            f"Пожалуйста, откройте страницу в настройках ВКонтакте и отправьте ссылку заново.",
+        )
+        return
+
     # --- ПРОВЕРКА ЛАЙКОВ ЗА ОДИН ЗАПРОС EXECUTE (ТОЛЬКО УНИКАЛЬНЫЕ ПОСТЫ) ---
     cursor = await db_conn.execute(
         """
@@ -399,10 +446,19 @@ async def handle_chat_message(message: Message):
     recent_items = await cursor.fetchall()
 
     try:
-        missing_likes = await check_likes_via_execute(user_id, recent_items)
+        missing_likes, inaccessible_items = await check_likes_via_execute(user_id, recent_items)
     except Exception as e:
         await send_and_enqueue_delete(message, f"⚠️ Ошибка API при проверке: {e}")
         return
+
+    # Если в очереди попались удалённые или закрытые записи — удаляем их из БД, чтобы они не мешали чату
+    if inaccessible_items:
+        for inc_type, inc_owner, inc_id in inaccessible_items:
+            await db_conn.execute(
+                "DELETE FROM posts WHERE peer_id = ? AND COALESCE(item_type, 'post') = ? AND owner_id = ? AND item_id = ?",
+                (peer_id, inc_type, inc_owner, inc_id),
+            )
+        await db_conn.commit()
 
     if missing_likes:
         if cmid:
