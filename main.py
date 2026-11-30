@@ -16,7 +16,6 @@ ALLOWED_PHOTO_SIZES = {
     "a", "b", "e", "i", "d", "j", "temp", "h", "g", "n", "f", "max"
 }
 
-
 def _sanitize_vk_object(obj):
     if isinstance(obj, dict):
         if "sizes" in obj and isinstance(obj["sizes"], list):
@@ -30,14 +29,12 @@ def _sanitize_vk_object(obj):
         for item in obj:
             _sanitize_vk_object(item)
 
-
 _orig_get_message = BotMessageView.get_message
 
-
-async def _patched_get_message(self, event, ctx_api, replace_mention):
+@staticmethod
+async def _patched_get_message(event, ctx_api, replace_mention):
     _sanitize_vk_object(event)
-    return await _orig_get_message(self, event, ctx_api, replace_mention)
-
+    return await _orig_get_message(event, ctx_api, replace_mention)
 
 BotMessageView.get_message = _patched_get_message
 
@@ -120,7 +117,7 @@ async def startup_tasks():
     await db_conn.commit()
 
     asyncio.create_task(background_maintenance_loop())
-    print("Бот запущен в оптимизированном режиме (очистка фото + защита от дублей).")
+    print("Бот запущен в оптимизированном режиме (патч размеров фото + защита от дублей).")
 
 
 async def background_maintenance_loop():
