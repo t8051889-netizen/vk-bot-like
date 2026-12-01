@@ -9,7 +9,18 @@ import aiosqlite
 from vkbottle import API
 from vkbottle.bot import Bot, Message
 from vkbottle.dispatch.views.bot.message import BotMessageView
+from vkbottle_types.events import GroupEventType
 
+
+@classmethod
+def _ignore_unknown_group_event(cls, value):
+    obj = str.__new__(cls, value)
+    obj._name_ = str(value).upper()
+    obj._value_ = value
+    return obj
+
+
+GroupEventType._missing_ = _ignore_unknown_group_event
 # --- ПАТЧ ДЛЯ VKBOTTLE: ОЧИСТКА НЕИЗВЕСТНЫХ РАЗМЕРОВ ФОТО ДО ВАЛИДАЦИИ PYDANTIC ---
 ALLOWED_PHOTO_SIZES = {
     "s", "m", "x", "o", "p", "q", "r", "k", "l", "y", "z", "c", "w",
@@ -76,6 +87,10 @@ FULL_URL_REGEX = re.compile(
     r"(https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(wall|photo|clip|video)(-?\d+)_(\d+)[^\s]*)"
 )
 SHORT_ITEM_REGEX = re.compile(r"(wall|photo|clip|video)(-?\d+)_(\d+)")
+
+PURE_LINK_REGEX = re.compile(
+    r"^https?://(?:[a-zA-Z0-9-]+\.)?vk\.(?:com|ru)/(?:wall|clip|video|photo)-?\d+_\d+(?:[^\s]*)?$"
+)
 
 TYPE_MAP = {
     "wall": "post",
@@ -753,7 +768,25 @@ async def handle_chat_message(message: Message):
             delay=DELETE_DELAY,
         )
         return
+        
+    # --- ПРОВЕРКА НА ЧИСТУЮ ССЫЛКУ (БЕЗ ЛИШНЕГО ТЕКСТА, СМАЙЛОВ И СИМВОЛОВ) ---
+    if not await is_chat_admin(peer_id, user_id) and not PURE_LINK_REGEX.match(text):
+        if cmid:
+            try:
+                await api_call_with_retry(
+                    lambda: bot.api.messages.delete(peer_id=peer_id, cmids=[cmid], delete_for_all=True)
+                )
+            except Exception as e:
+                print(f"Не удалось удалить сообщение с лишним текстом (cmid={cmid}): {e}")
 
+        await send_and_enqueue_delete(
+            message,
+            f"{mention}, в этом чате принимаются только чистые ссылки на посты, фото или клипы ВК ❤️ "
+            f"Удали, пожалуйста, лишний текст, смайлы или символы и пришли просто одну ссылку! ✨",
+            delay=DELETE_DELAY,
+        )
+        return
+        
     # --- ПРОВЕРКА АКТИВНОЙ БЛОКИРОВКИ НА 24 ЧАСА ---
     _, _, ban_until = await get_penalty_row(peer_id, user_id)
     now = time.time()
